@@ -1,0 +1,344 @@
+C51 COMPILER V9.53.0.0   MAIN                                                              06/19/2025 00:31:38 PAGE 1   
+
+
+C51 COMPILER V9.53.0.0, COMPILATION OF MODULE MAIN
+OBJECT MODULE PLACED IN .\Objects\main.obj
+COMPILER INVOKED BY: D:\app\keil5\Keil_v5\Keil_v5\C51\BIN\C51.EXE main.c OPTIMIZE(8,SPEED) BROWSE DEBUG OBJECTEXTEND PRI
+                    -NT(.\Listings\main.lst) TABS(2) OBJECT(.\Objects\main.obj)
+
+line level    source
+
+   1          #include <regx52.h>
+   2          #include <absacc.h>
+   3          #include "LCD1602.h"
+   4          #include "Delay.h"
+   5          #include <intrins.h>
+   6          #include "DS1302.h"
+   7          #include "DS18B20.h"
+   8          
+   9          // 硬件定义
+  10          #define PA XBYTE[0xfff8] 
+  11          #define PB XBYTE[0xfff9] 
+  12          #define PC XBYTE[0xfffa] 
+  13          #define COM XBYTE[0xfffb] 
+  14          
+  15          // 按键定义
+  16          sbit key_start = P3^1;  // 计时控制键
+  17          sbit key_set = P3^0;    // 设置键
+  18          sbit key_up = P3^2;     // 增加值
+  19          sbit key_down = P3^3;   // 减少值
+  20          
+  21          // 外设控制
+  22          sbit Buzzer = P1^3;     // 蜂鸣器
+  23          sbit LED = P1^4;        // 指示灯
+  24          
+  25          // DS1302接口
+  26          sbit DS1302_RST = P1^0;  // 复位
+  27          sbit DS1302_SCLK = P1^1; // 时钟
+  28          sbit DS1302_IO = P1^2;   // 数据
+  29          
+  30          // 数码管段码表（共阴极）
+  31          unsigned char code segCode[] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};  
+  32          unsigned char code segCodeDP[] = {0xBF, 0x86, 0xDB, 0xCF, 0xE6, 0xED, 0xFD, 0x87, 0xFF, 0xEF}; 
+  33          
+  34          // 全局变量
+  35          unsigned char digit[4];        // 数码管显示缓存
+  36          unsigned char state = 0;       // 系统状态：0-初始 1-计时 2-暂停 3-完成
+  37          unsigned int timeCount = 0;    // 计时计数器(10ms为单位)
+  38          bit isSetting = 0;             // 设置模式标志
+  39          unsigned int cycleCount = 0;   // 周期计数器
+  40          bit ledState = 0;              // LED状态
+  41          bit buzzerState = 0;           // 蜂鸣器状态
+  42          unsigned int buzzerCount = 0;  // 蜂鸣器计数器
+  43          bit showRealTime = 0;          // 显示实时时间标志
+  44          unsigned int updateCount = 0;  // 更新计数器
+  45          
+  46          // 数码管显示函数
+  47          void display() {
+  48   1          P2 = 0x08;  // 第1位数码管
+  49   1          PA = segCode[digit[0]];
+  50   1          Delay(1);
+  51   1          
+  52   1          P2 = 0x04;  // 第2位数码管
+  53   1          PA = segCode[digit[1]];
+  54   1          Delay(1);
+C51 COMPILER V9.53.0.0   MAIN                                                              06/19/2025 00:31:38 PAGE 2   
+
+  55   1          
+  56   1          P2 = 0x02;  // 第3位数码管(带小数点)
+  57   1          PA = segCodeDP[digit[2]];
+  58   1          Delay(1);
+  59   1          
+  60   1          P2 = 0x01;  // 第4位数码管
+  61   1          PA = segCode[digit[3]];
+  62   1          Delay(1);
+  63   1      }
+  64          
+  65          // 定时器0初始化(10ms定时)
+  66          void timer0Init() {
+  67   1          TMOD |= 0x01;       // 定时器0模式1
+  68   1          TH0 = (65536 - 10000) / 256;  // 10ms初值
+  69   1          TL0 = (65536 - 10000) % 256;
+  70   1          ET0 = 1;            // 使能定时器中断
+  71   1          EA = 1;             // 开总中断
+  72   1          TR0 = 0;            // 初始停止定时器
+  73   1      }
+  74          
+  75          // 按键扫描函数
+  76          unsigned char KeyScan() {
+  77   1          static unsigned char key_cache = 0xFF;
+  78   1          unsigned char key_value, key_return = 0;
+  79   1          
+  80   1          key_value = P3 & 0x0F;  // 读取低4位按键状态
+  81   1          
+  82   1          if(key_value != 0x0F) {  // 检测到按键按下
+  83   2              Delay(10);           // 消抖
+  84   2              if(key_value != 0x0F) {  // 确认按下
+  85   3                  key_cache = key_value;
+  86   3                  switch(key_value) {
+  87   4                      case 0x0E: key_return = 1; break;  // key_set
+  88   4                      case 0x0D: key_return = 2; break;  // key_start
+  89   4                      case 0x0B: key_return = 3; break;  // key_up
+  90   4                      case 0x07: key_return = 4; break;  // key_down
+  91   4                  }
+  92   3              }
+  93   2          }
+  94   1          
+  95   1          while((P3 & 0x0F) != 0x0F);  // 等待按键释放
+  96   1          
+  97   1          return key_return;
+  98   1      }
+  99          
+ 100          // 更新DS1302时间到数码管显示(HH.MM格式)
+ 101          void UpdateDS1302TimeToDigit() {
+ 102   1          DS1302_ReadTime();    
+ 103   1          // 格式化到数码管显示
+ 104   1          digit[3] = DS1302_Time[3] / 10;     // 小时十位
+ 105   1          digit[2] = DS1302_Time[3] % 10;     // 小时个位
+ 106   1          digit[1] = DS1302_Time[4] / 10;   // 分钟十位
+ 107   1          digit[0] = DS1302_Time[4] % 10;   // 分钟个位
+ 108   1      }
+ 109          
+ 110          // 在LCD上显示DS1302时间(HH:MM:SS格式)
+ 111          void ShowDS1302TimeOnLCD() { 
+ 112   1          DS1302_ReadTime();    
+ 113   1          // 显示到LCD
+ 114   1          LCD_SetCursor(1, 1);
+ 115   1          LCD_ShowString(1, 1, "DS1302 Time:");
+ 116   1          
+C51 COMPILER V9.53.0.0   MAIN                                                              06/19/2025 00:31:38 PAGE 3   
+
+ 117   1          LCD_SetCursor(2, 1);
+ 118   1          LCD_ShowNum(2, 1, DS1302_Time[3], 2);     // 显示小时
+ 119   1          LCD_WriteChar(':');
+ 120   1          LCD_ShowNum(2, 4,  DS1302_Time[4], 2);   // 显示分钟
+ 121   1          LCD_WriteChar(':');
+ 122   1          LCD_ShowNum(2, 7,  DS1302_Time[5], 2);   // 显示秒
+ 123   1      }
+ 124          
+ 125          // 更新计时值到LCD显示，同时在右侧显示温度
+ 126          void UpdateTimerDisplay() {
+ 127   1          unsigned int minutes = timeCount / 6000;  // 分钟
+ 128   1          unsigned int seconds = (timeCount % 6000) / 100;  // 秒
+ 129   1          int temp = 25;
+ 130   1          //int temp = DS18B20_ReadTemp();  // 读取温度
+ 131   1          unsigned char tempInt = (unsigned char)temp;  // 温度整数部分
+ 132   1          //unsigned char tempDec = (unsigned char)((temp - tempInt) * 10);  // 温度小数部分（1位）
+ 133   1          
+ 134   1          LCD_SetCursor(1, 1);
+ 135   1          if (state == 1) {
+ 136   2              LCD_ShowString(1, 1, "Timing:    ");
+ 137   2          } else {
+ 138   2              LCD_ShowString(1, 1, "Stopped:   ");
+ 139   2          }
+ 140   1          // 在 Stopped/Timing 右侧显示温度
+ 141   1          LCD_SetCursor(1, 9);
+ 142   1          LCD_ShowNum(1, 9, tempInt, 2); 
+ 143   1          //LCD_WriteChar('.');
+ 144   1          //LCD_ShowNum(1, 12, tempDec, 1); 
+ 145   1          LCD_WriteChar('C');
+ 146   1          
+ 147   1          LCD_SetCursor(2, 1);
+ 148   1          LCD_ShowNum(2, 1, minutes, 2);  // 显示分钟
+ 149   1          LCD_WriteChar(':');
+ 150   1          LCD_ShowNum(2, 4, seconds, 2);  // 显示秒
+ 151   1      }
+ 152          
+ 153          // 设置时间函数
+ 154          void SetTime() {
+ 155   1          unsigned char key = KeyScan();
+ 156   1      
+ 157   1          // 设置键(P3^0)：切换到DS1302时间显示模式
+ 158   1          if (key == 1) {
+ 159   2              showRealTime = !showRealTime;
+ 160   2              
+ 161   2              if (showRealTime) {
+ 162   3                  TR0 = 0;  // 暂停计时
+ 163   3                  ShowDS1302TimeOnLCD();  // 显示DS1302时间
+ 164   3                  UpdateDS1302TimeToDigit();  // 更新数码管显示
+ 165   3              } else {
+ 166   3                  UpdateTimerDisplay();  // 恢复计时显示（包含温度）
+ 167   3              }
+ 168   2          }
+ 169   1      
+ 170   1          // 计时键(P3^1)：控制计时状态
+ 171   1          if (key == 2 && !showRealTime) {
+ 172   2              static unsigned char pressCount = 0;
+ 173   2              pressCount++;
+ 174   2              
+ 175   2              switch (pressCount) {
+ 176   3                  case 1:  // 开始计时
+ 177   3                      state = 1;
+ 178   3                      TR0 = 1;  // 启动定时器
+C51 COMPILER V9.53.0.0   MAIN                                                              06/19/2025 00:31:38 PAGE 4   
+
+ 179   3                      UpdateTimerDisplay();
+ 180   3                      break;
+ 181   3                      
+ 182   3                  case 2:  // 暂停计时
+ 183   3                      state = 2;
+ 184   3                      TR0 = 0;  // 停止定时器
+ 185   3                      UpdateTimerDisplay();
+ 186   3                      break;
+ 187   3                      
+ 188   3                  case 3:  // 继续计时
+ 189   3                      state = 1;
+ 190   3                      TR0 = 1;  // 启动定时器
+ 191   3                      UpdateTimerDisplay();
+ 192   3                      break;
+ 193   3                      
+ 194   3                  case 4:  // 暂停计时
+ 195   3                      state = 2;
+ 196   3                      TR0 = 0;  // 停止定时器
+ 197   3                      UpdateTimerDisplay();
+ 198   3                      break;
+ 199   3                      
+ 200   3                  case 5:  // 重置计时
+ 201   3                      state = 4;
+ 202   3                      TR0 = 0;  // 停止定时器
+ 203   3                      timeCount = 0;  // 清零计时
+ 204   3                      pressCount = 0;  // 重置计数
+ 205   3                      UpdateTimerDisplay();
+ 206   3                      break;
+ 207   3              }
+ 208   2          }
+ 209   1      
+ 210   1          // 上键：增加计时值
+ 211   1          if (key == 3 && !TR0 && !showRealTime) {
+ 212   2              timeCount += 100;  // 增加1秒(100*10ms)
+ 213   2              if (timeCount > 9999) timeCount = 9999;  // 限制最大值
+ 214   2              UpdateTimerDisplay();
+ 215   2          }
+ 216   1      
+ 217   1          // 下键：减少计时值
+ 218   1          if (key == 4 && !TR0 && !showRealTime && timeCount >= 100) {
+ 219   2              timeCount -= 100;  // 减少1秒
+ 220   2              UpdateTimerDisplay();
+ 221   2          }
+ 222   1      }
+ 223          
+ 224          // 主函数
+ 225          void main() {
+ 226   1          COM = 0x80;  // 初始化I/O控制寄存器
+ 227   1          
+ 228   1          timer0Init();  // 初始化定时器
+ 229   1          LCD_Init();    // 初始化LCD
+ 230   1        
+ 231   1          /*DS1302*/
+ 232   1          DS1302_Init(); // 初始化DS1302
+ 233   1          DS1302_SetTime();//写入时间
+ 234   1          /*DS1302*/
+ 235   1          
+ 236   1          LED = 0;       // 初始化LED
+ 237   1          Buzzer = 0;    // 初始化蜂鸣器
+ 238   1          
+ 239   1          // 初始化数码管显示
+ 240   1          digit[0] = digit[1] = digit[2] = digit[3] = 0;
+C51 COMPILER V9.53.0.0   MAIN                                                              06/19/2025 00:31:38 PAGE 5   
+
+ 241   1          
+ 242   1          // 初始化LCD显示
+ 243   1          UpdateTimerDisplay();
+ 244   1          
+ 245   1          while (1) {
+ 246   2              SetTime();  // 处理按键输入
+ 247   2              
+ 248   2              // 实时更新显示
+ 249   2              if (showRealTime) {
+ 250   3                  UpdateDS1302TimeToDigit();  // 更新数码管显示
+ 251   3                  
+ 252   3                  updateCount++;
+ 253   3                  if (updateCount >= 100) {  // 约1秒更新一次LCD
+ 254   4                      updateCount = 0;
+ 255   4                      ShowDS1302TimeOnLCD();
+ 256   4                  }
+ 257   3              } else {
+ 258   3                  // 更新计时值到数码管
+ 259   3                  digit[0] = timeCount % 10;
+ 260   3                  digit[1] = (timeCount / 10) % 10;
+ 261   3                  digit[2] = (timeCount / 100) % 10;
+ 262   3                  digit[3] = (timeCount / 1000) % 10;
+ 263   3              }
+ 264   2              
+ 265   2              display();  // 数码管动态扫描显示
+ 266   2          }
+ 267   1      }
+ 268          
+ 269          // 定时器0中断服务函数(10ms)
+ 270          void timer0() interrupt 1 {
+ 271   1          TH0 = (65536 - 10000) / 256;  // 重新加载初值
+ 272   1          TL0 = (65536 - 10000) % 256;
+ 273   1          
+ 274   1          if (!showRealTime) {  // 非实时时间显示模式
+ 275   2              timeCount++;
+ 276   2              if (timeCount >= 9999) {  // 计时结束
+ 277   3                  timeCount = 0;
+ 278   3                  state = 3;  // 完成状态
+ 279   3                  TR0 = 0;    // 停止定时器
+ 280   3              }
+ 281   2          }
+ 282   1      
+ 283   1          // 周期控制（用于LED和蜂鸣器）
+ 284   1          if (state == 1 && !showRealTime) {  // 计时状态
+ 285   2              cycleCount++;
+ 286   2      
+ 287   2              if (cycleCount >= 500) {  // 5秒周期
+ 288   3                  cycleCount = 0;
+ 289   3                  buzzerCount = 0;
+ 290   3                  LED = 1;           // 点亮LED
+ 291   3                  buzzerState = 1;   // 开启蜂鸣器
+ 292   3              }
+ 293   2      
+ 294   2              if (cycleCount < 100) {  // 前1秒
+ 295   3                  buzzerCount++;
+ 296   3                  if (buzzerCount % 2 == 0) {  // 500Hz频率
+ 297   4                      buzzerState = !buzzerState;  // 蜂鸣器切换状态
+ 298   4                  }
+ 299   3              } else {
+ 300   3                  buzzerState = 0;  // 关闭蜂鸣器
+ 301   3                  LED = 0;          // 关闭LED
+ 302   3              }
+C51 COMPILER V9.53.0.0   MAIN                                                              06/19/2025 00:31:38 PAGE 6   
+
+ 303   2          } else {
+ 304   2              cycleCount = 0;
+ 305   2              buzzerState = 0;
+ 306   2              LED = 0;
+ 307   2          }
+ 308   1      
+ 309   1          Buzzer = buzzerState;  // 更新蜂鸣器状态
+ 310   1      }
+
+
+MODULE INFORMATION:   STATIC OVERLAYABLE
+   CODE SIZE        =    899    ----
+   CONSTANT SIZE    =     57    ----
+   XDATA SIZE       =   ----    ----
+   PDATA SIZE       =   ----    ----
+   DATA SIZE        =     15       8
+   IDATA SIZE       =   ----    ----
+   BIT SIZE         =      4    ----
+END OF MODULE INFORMATION.
+
+
+C51 COMPILATION COMPLETE.  0 WARNING(S),  0 ERROR(S)
